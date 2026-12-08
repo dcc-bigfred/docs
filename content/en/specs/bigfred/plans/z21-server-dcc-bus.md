@@ -1,5 +1,11 @@
 # Implementation plan — Z21 server in dcc-bus
 
+> **Superseded in part (2026-12).** A user may have any number of handsets on a command
+> station, in any mix of protocols. The `byuser` key and the "already paired" error are
+> gone, LongFred pairs over `/handsets-api/v1`, and the client list is now
+> `GET …/remotes/handsets` with `remote.handsetsChanged`. Current behaviour:
+> [`docs/handsets.md`](https://github.com/dcc-bigfred/bigfred/blob/master/docs/handsets.md) in the BigFred repository.
+
 Expose an **optional inbound Z21 LAN UDP server** inside the `dcc-bus` daemon so
 physical handsets (Roco Z21 app, Z21 handheld, etc.) can drive locomotives through
 the same command path as the browser WebSocket throttle. The server reuses
@@ -264,7 +270,6 @@ convention).
 |-----|-----|---------|
 | `bigfred:remote:req:{layoutId}:{csId}:{reqId}` | **5 min** | `RemotePendingWire` — for Z21, `reqId` = `z21:{cv3}:{cv4}`; includes `protocol`, `userId`, `displayLabel`, `vehicleIds[]`, `allowedAddrs[]`, `allowAllVehicles`, `handsetBrakeSecs`, `pairingCV3`, `pairingCV4`, `createdAt` |
 | `bigfred:remote:active:{layoutId}:{csId}:{clientKey}` | None; evicted on §1.1 idle | `RemoteSessionWire` — `{protocol, userId, vehicleIds[], allowedAddrs[], allowAllVehicles, pairedAt, pairingCV3, pairingCV4, lastSeenAt, clientKey, handsetBrakeSecs}` |
-| `bigfred:remote:byuser:{layoutId}:{csId}:{userId}` | None | STRING → active `clientKey` (one pilot per user per CS) |
 | `bigfred:remote:reqbyuser:{layoutId}:{csId}:{userId}` | None | STRING → pending `req` key for this user |
 | `bigfred:remote:reqdedup:{layoutId}:{csId}:{protocol}` | None | SET of pending pair labels (`cv3:cv4` for Z21) |
 | `bigfred:remote:clients:{layoutId}:{csId}` | **30 min** (sticky idle) | `RemoteClientsSnapshotWire` — live handset presence for admin UI |
@@ -289,9 +294,8 @@ when `now - lastSeenAt > 60s` (sweeper) or on `LAN_LOGOFF`.
 `PairViaCV3CV4(pairingCV3, pairingCV4, clientKey, meta)`:
 
 1. `GET bigfred:remote:req:{layoutId}:{csId}:z21:{cv3}:{cv4}` — miss or expired → fail
-2. `SET` `active` for `clientKey` copying scope fields; set `lastSeenAt = now`; evict prior session for same user if different `clientKey`
+2. `SET` `active` for `clientKey` copying scope fields; set `lastSeenAt = now`; other sessions of the user stay
 3. `DEL` the matched `req` key (and `reqbyuser` / dedup index)
-4. `SET byuser:…` → `clientKey`
 
 **Removed from earlier drafts:** `z21pair:pending:*`, `POST …/confirm`, pending
 client list in the UI.
@@ -332,12 +336,12 @@ Base path scoped by layout + command station. Used by `/remotes/z21`.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/api/v1/layouts/{lid}/command-stations/{csid}/remotes/status` | **Status** for the current user: `{paired, protocol?, clientKey?, pairedAt?, lastSeenAt?, allowAllVehicles, allowedVehicles[], pendingPairing?}`. `pendingPairing` = `{protocol, pairingCV3, pairingCV4, displayLabel, expiresAt}` while a `req` exists for this user. |
-| `GET` | `…/remotes/clients` | **Admin-only** (effective admin role, incl. sudo): snapshot of all connected handsets on this CS (`ipStickiness`, `clients[]` with IP + user login). The `remote.clientsChanged` WS event is likewise scoped to admin sessions. |
+| `GET` | `/api/v1/layouts/{lid}/command-stations/{csid}/remotes/status` | **Status** for the current user: `{handsets[], pendingPairing?, availableProtocols[]}`. `pendingPairing` = `{protocol, pairingCV3, pairingCV4, displayLabel, expiresAt}` while a `req` exists for this user. |
+| `GET` | `/api/v1/layouts/{lid}/remotes/handsets` | **Admin-only** (effective admin role, incl. sudo): all paired or connected handsets of the layout with their owners. The `remote.handsetsChanged` WS event is likewise scoped to admin sessions. |
 | `POST` | `…/remotes/{protocol}/pairing` | Start pairing (`protocol` = `z21` today). Body: `{vehicleIds?, allowAllVehicles?, handsetBrakeSecs?}`. Requires `z21ServerEnabled` for Z21. Returns `{pairingCV3, pairingCV4, displayLabel, expiresAt, instructions}`. |
 | `DELETE` | `…/remotes/pairing` | Cancel pending pairing for the current user. |
-| `PATCH` | `…/remotes/session` | Update paired session scope: `{vehicleIds?, allowAllVehicles?, handsetBrakeSecs?}` without re-pairing. |
-| `DELETE` | `…/remotes/session` | **Unpair** active session for the current user. |
+| `PATCH` | `…/remotes/session?clientKey=` | Update the scope of one handset: `{vehicleIds?, allowAllVehicles?, handsetBrakeSecs?}` without re-pairing. |
+| `DELETE` | `…/remotes/session?clientKey=` | **Unpair** one handset of the current user. |
 
 Implementation: `server/cmd/remote.go`, `server/http/remote.go`, Redis via `remotepairing.Store`.
 Vehicle validation reuses `DriveSecurityContext` rules.
@@ -508,8 +512,8 @@ the app router and linked from the main nav (e.g. “Remotes” / “Z21 handset
 | **Pair** | “Generate” → e.g. **CV3 = 122**, **CV4 = 145** + 5-min TTL | Hidden or “Re-pair” (unpair first) |
 | **Unpair** | — | “Disconnect handset” → `DELETE …/remotes/session` |
 
-**Data:** `GET …/remotes/status` on load and after mutations; optional WS event
-`remote.clientsChanged` for live client list. i18n namespace `z21Remote` (`en`, `pl`,
+**Data:** `GET …/remotes/status` on load and after mutations; WS event
+`remote.myHandsetsChanged` for live changes. i18n namespace `z21Remote` (`en`, `pl`,
 `de`).
 
 **API client:** `web/src/api/remotes.ts` with React Query hooks

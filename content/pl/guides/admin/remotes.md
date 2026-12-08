@@ -1,17 +1,17 @@
 # Sesje pilotów
 
-Sparowany pilot ma **dwa** niezależne stany. Ich pomieszanie to najczęstszy
-powód, dla którego operator klubu nie rozumie, czemu pilota nie ma na liście
-albo czemu parowanie zwraca **Masz już aktywną sesję pilota**.
+Użytkownik może mieć dowolną liczbę pilotów na jednej centralce. Każdy ma **dwa**
+niezależne stany. Ich pomieszanie to najczęstszy powód, dla którego operator klubu nie
+rozumie, czemu pilot jest offline, a nadal sparowany.
 
 | Stan | Gdzie żyje | Co oznacza |
 |------|------------|------------|
-| **Obecność** | Daemon `dcc-bus` tej centralki | Pilot jest **teraz** na liście klientów na stronie **Piloty** |
+| **Obecność** | Daemon `dcc-bus` tej centralki | Pilot ma stan **Online** |
 | **Parowanie** | Redis (`bigfred:remote:active:…`) | Użytkownik może wrócić **bez nowego kodu / PIN-u** |
 
-WiThrottle może zniknąć z listy i wrócić bez ponownego parowania.
-Pilot Z21 (ustawienia domyślne) nie: gdy wiersz znika, parowanie ginie razem
-z nim.
+Pilot WiThrottle może się rozłączyć i wrócić bez ponownego parowania.
+Pilot Z21 (ustawienia domyślne) nie: po minucie ciszy znika jego parowanie,
+a z nim wiersz na liście.
 
 Ta strona dotyczy **życia sesji**. Lease jazdy (kto może ruszyć który adres)
 to osobna warstwa — zobacz [Sloty](slots.md).
@@ -25,7 +25,7 @@ Każdy sparowany pilot podlega trzem timeoutom. Nie dzielą jednego ustawienia.
 | Zegar | Domyślnie | Co się dzieje |
 |-------|-----------|---------------|
 | **Hamulec bezczynności** (`handsetBrakeSecs`, 6–60 s, domyślnie **6 s**) | Ustawiany przy parowaniu | Lokomotywy tego pilota są hamowane. Sesja zostaje. Wiersz dostaje znacznik **Zahamowano (bezczynność)**. |
-| **Obecność** | Zależnie od protokołu (niżej) | Wiersz znika z żywej listy klientów |
+| **Obecność** | Zależnie od protokołu (niżej) | Pilot przechodzi w stan **Offline** |
 | **Parowanie** | Zależnie od protokołu (niżej) | Sesja w Redisie jest kasowana; trzeba parować od nowa |
 
 Każdy ruch UDP albo TCP liczy się jako aktywność, w tym keepalive’e, które
@@ -51,11 +51,8 @@ wygląda jak **nowy** pilot.
 | Cisza **6 s – 60 s** | Zostaje | Zostaje | Składy zahamowane; wiersz **Zahamowano (bezczynność)** |
 | Cisza **ponad 60 s** | Znika | **Znika** | Trzeba parować od nowa |
 | Aplikacja zamknięta / zanik Wi-Fi, powrót **w 60 s na tym samym IP:port** | Odświeżona | Zostaje | Kontynuacja |
-| Reconnect z **nowym portem UDP** | Nowy wiersz | Stare parowanie nadal zajmuje użytkownika | Parowanie zwraca *masz już aktywną sesję*, aż stary wiersz wygaśnie (~60 s) albo ktoś kliknie **Usuń sparowanego pilota** |
-| Restart `dcc-bus` | Lista pusta, potem odtworzona z Redisa | Zostaje (do 72 h bezczynnego TTL) | Można wrócić bez parowania aż do tego TTL |
-
-Na tym wierszu **nie ma** podpisu „Sesja wygasa …”. Parowanie ginie razem z
-obecnością, więc odliczanie nic by nie dodało ponad **Ostatnio widziany**.
+| Reconnect z **nowym portem UDP** | Nowy wiersz | Stare parowanie zostaje do wygaśnięcia (~60 s) | Trzeba parować od nowa; stary wiersz w tym nie przeszkadza |
+| Restart `dcc-bus` | Lista pusta, potem odtworzona z Redisa | Zostaje, jeśli pilot odezwie się w ciągu minuty od startu | Kontynuacja albo ponowne parowanie |
 
 ### Aplikacja Z21 / WlanMaus — przypisanie do IP **włączone**
 
@@ -72,19 +69,19 @@ konfiguracji):
 |-----------|----------|-----------|
 | Cisza **ponad 60 s** | Zostaje (do 72 h) | Zostaje |
 | Reconnect, **to samo IP, nowy port** | Ten sam wiersz | Zostaje |
-| Reconnect, **inne IP** | Nowy wiersz | Stare parowanie trzyma użytkownika do odparowania albo 72 h |
+| Reconnect, **inne IP** | Nowy wiersz | Stare parowanie zostaje do odparowania albo 72 h; nowe działa obok niego |
 | Dwa piloty za **tym samym IP NAT** | **Jedna** sesja | Drugie urządzenie dziedziczy parowanie pierwszego użytkownika |
 
 Włączaj to tylko wtedy, gdy router klubu trzyma stabilne IP per pilot
 (rezerwacja DHCP albo stickiness źródłowego IP na NAT). W przeciwnym razie
 kolejny gość może dostać adres, na którym wciąż wisi cudze parowanie.
 
-### WiThrottle / Engine Driver / WiFred
+### WiThrottle / LongFred / Engine Driver / WiFred
 
 Obecność i parowanie są **rozdzielone**. Zamknięcie gniazda TCP (albo idle
-sweep po **120 s** ciszy na zawieszonym gnieździe) usuwa wiersz. Parowanie w
-Redisie żyje aż do **72 godzin** bez aktywności, aż pilot wyśle `Q`, albo aż
-ktoś kliknie **Usuń sparowanego pilota**.
+sweep po **120 s** ciszy na zawieszonym gnieździe) zmienia stan na **Offline**.
+Parowanie w Redisie żyje aż do **72 godzin** bez aktywności, aż pilot wyśle `Q`,
+albo aż ktoś go odparuje.
 
 | Zdarzenie | Obecność | Parowanie | Co widzi użytkownik |
 |-----------|----------|-----------|---------------------|
@@ -95,21 +92,31 @@ ktoś kliknie **Usuń sparowanego pilota**.
 | Bezczynność **72 h** bez powrotu | Znika | **Znika** | Trzeba parować od nowa |
 | Restart `dcc-bus` | Lista pusta | Zostaje | Reconnect bez parowania |
 
-Podpis **Sesja wygasa …** jest tu pokazywany. To deadline parowania w Redisie
-(ostatnio widziany + 72 h), a nie żywotność gniazda TCP.
+**Sesja wygasa** w szczegółach to termin ważności parowania (ostatnio widziany +
+72 h), a nie żywotność gniazda TCP.
+
+**LongFred** z zapisanym loginem i PIN-em nigdy nie potrzebuje kodu: gdy nie ma sesji,
+rejestruje się ponownie sam.
 
 ---
 
-## Co widać na stronie Piloty
+## Co widać
 
-**Menu → Moje → Piloty**, per centralka.
+Użytkownik ma swoje piloty w **Menu → Moje → Piloty**. Administrator ma wszystkie piloty
+makiety w **Menu → Administracja → Piloty**, także połączone, których nikt nie sparował.
+Obie strony odświeżają się same.
 
-| UI | Znaczenie |
-|----|-----------|
-| Wiersz na liście | Obecność w żywym daemonie |
-| **Zahamowano (bezczynność)** | Wszedł zegar hamulca; parowanie nadal ważne |
-| **Sesja wygasa …** | Parowanie przeżywa obecność (WiThrottle albo Z21 z przypisaniem do IP). **Brak tego podpisu przy domyślnym Z21 jest oczekiwany.** |
-| **Usuń sparowanego pilota** | Kasuje parowanie w Redisie **i** obecność. Właściciel może to zrobić dla własnej sesji. |
+| Kolumna | Znaczenie |
+|---------|-----------|
+| **Właściciel**, **Pilot**, **Centralka** | Kto, co i gdzie sparował |
+| **Stan** | **Online**, **Offline** (sparowany, niepołączony), **Zahamowano (bezczynność)**, **Niesparowany** |
+| **Zasięg**, **Bateria** | LongFred zgłasza je co minutę. Inne piloty ich nie zgłaszają; w komórce jest „—” |
+| **Ping** | Mierzy go hub (BigFred OS). Wiele telefonów nie odpowiada; w komórce jest „—” |
+| **Odłącz** | Odparowuje pilota; prowadzone przez niego lokomotywy zatrzymują się awaryjnie. Trafia do dziennika audytu |
+
+**Odłączenie nie jest blokadą.** LongFred z zapisanym loginem sparuje się ponownie, gdy
+jego operator ruszy manetką albo połączy się od nowa. Trwale odcina dopiero dezaktywacja
+konta.
 
 ---
 
@@ -117,11 +124,11 @@ Podpis **Sesja wygasa …** jest tu pokazywany. To deadline parowania w Redisie
 
 | Objaw | Prawdopodobna przyczyna | Co zrobić |
 |-------|-------------------------|-----------|
-| Parowanie zwraca *Masz już aktywną sesję pilota* | Redis nadal trzyma parowanie tego użytkownika na tej centralce (inne urządzenie, zmiana portu Z21 albo WiThrottle, które się rozłączyło, ale wciąż jest sparowane) | Na **Pilotach** **Usuń sparowanego pilota** dla tego użytkownika albo poczekaj: ~60 s przy domyślnym Z21, do 72 h przy WiThrottle / sticky Z21 |
 | Użytkownik Z21 musi parować od nowa po minucie w tunelu / na chwiejnym Wi-Fi | Domyślny Z21 idzie za LAN §1.1 (60 s bez UDP) | Oczekiwane. Jeśli klub ma stabilne IP per pilot, rozważ przypisanie do IP — i przeczytaj koszt wyżej |
-| Użytkownik Z21 musi parować od nowa po każdym zablokowaniu ekranu, nawet po kilku sekundach | Zmienił się źródłowy port UDP; stary `IP:port` nadal zajmuje slot użytkownika | Poczekaj ~60 s albo włącz przypisanie do IP, jeśli adresy są zarezerwowane |
-| WiThrottle zniknął z listy, a po otwarciu aplikacji dalej jedzie | Obecność spadła; parowanie przeżyło | Oczekiwane — to nie wyciek |
-| Duch Z21 na liście, którego nikt nie trzyma | Sticky Z21 (albo restart daemona, który odtworzył parowanie) bez niedawnego UDP | **Usuń sparowanego pilota** albo poczekaj na 72 h TTL parowania |
+| Użytkownik Z21 musi parować od nowa po każdym zablokowaniu ekranu, nawet po kilku sekundach | Zmienił się źródłowy port UDP, więc to dla BigFreda nowy pilot | Włącz przypisanie do IP, jeśli adresy są zarezerwowane |
+| WiThrottle jest offline, a po otwarciu aplikacji dalej jedzie | Obecność spadła; parowanie przeżyło | Oczekiwane |
+| LongFred pokazuje „Zaktualizuj BigFred” | BigFred jest starszy niż oprogramowanie pilota | Zaktualizuj BigFreda |
+| Duch Z21 na liście, którego nikt nie trzyma | Sticky Z21 bez niedawnego UDP | **Odłącz** albo poczekaj na 72 h TTL parowania |
 | Dwa WlanMausy walczą o te same loki po włączeniu stickiness | Dzielą jedno publiczne/NAT IP, więc dzielą jedną sesję | Wyłącz stickiness albo daj każdemu pilotowi zarezerwowany adres DHCP |
 
 ---
@@ -129,5 +136,6 @@ Podpis **Sesja wygasa …** jest tu pokazywany. To deadline parowania w Redisie
 ## Powiązane
 
 - Instrukcja użytkownika: [Piloty](../user/remotes.md)
+- Parowanie, API pilotów i zasady zatrzymywania: [`docs/handsets.md`](https://github.com/dcc-bigfred/bigfred/blob/master/docs/handsets.md) w repozytorium BigFreda (po angielsku)
 - Reguła bezczynności Z21 LAN: [Protokół §1.1](../../specs/bigfred/protos/z21.md#11-communication)
 - Lease jazdy (kto może ruszyć który adres): [Sloty](slots.md)
