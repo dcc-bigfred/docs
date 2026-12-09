@@ -1,17 +1,17 @@
 # Handset sessions
 
-A paired handset has **two** independent states. Mixing them up is the usual
-reason a club operator cannot tell why a throttle vanished from the list, or
-why pairing returns **You already have an active handset session**.
+A user can have any number of handsets on a command station. Each has **two**
+independent states. Mixing them up is the usual reason a club operator cannot tell
+why a throttle is offline but still paired.
 
 | State | Where it lives | What it means |
 |-------|----------------|---------------|
-| **Presence** | The `dcc-bus` daemon for that command station | The handset is on the **Remotes** client list right now |
+| **Presence** | The `dcc-bus` daemon for that command station | The handset is shown as **Online** |
 | **Pairing** | Redis (`bigfred:remote:active:…`) | The user may come back **without a new pairing code / PIN** |
 
-WiThrottle can leave the list and still come back without pairing again.
-A Z21 handset (default settings) cannot: when the row disappears, the pairing
-is gone too.
+A WiThrottle handset can go offline and come back without pairing again.
+A Z21 handset (default settings) cannot: after a minute of silence its pairing
+is gone, and so is its row.
 
 This page is about **session lifetime**. Drive leases (who may move which
 address) are a separate layer — see [Slots](slots.md).
@@ -26,7 +26,7 @@ single setting.
 | Clock | Default | What happens |
 |-------|---------|--------------|
 | **Idle brake** (`handsetBrakeSecs`, 6–60 s, default **6 s**) | Set at pairing | Locos driven by that handset are braked. The session stays. The row shows **Braked (idle)**. |
-| **Presence** | Protocol-specific (below) | The row is removed from the live client list |
+| **Presence** | Protocol-specific (below) | The handset goes **Offline** |
 | **Pairing** | Protocol-specific (below) | Redis session is deleted; the user must pair again |
 
 Any UDP or TCP traffic counts as activity, including Z21 keepalives the app
@@ -52,11 +52,8 @@ looks like a **new** handset.
 | Silent **6 s – 60 s** | Stays | Stays | Locos braked; row tagged **Braked (idle)** |
 | Silent **over 60 s** | Gone | **Gone** | Must pair again |
 | App closed / Wi-Fi drop, back **within 60 s on the same IP:port** | Refreshed | Stays | Continues |
-| Reconnect with a **new UDP port** | New row | Old pairing still holds the user | Pairing fails with *already have an active session* until the old row times out (~60 s) or someone clicks **Remove paired handset** |
-| `dcc-bus` restart | List empty, then rebuilt from Redis | Stays (up to 72 h idle TTL) | Can come back without pairing until that TTL |
-
-There is **no** “Session expires …” caption on this row. Pairing dies with
-presence, so a countdown would add nothing beyond **Last seen**.
+| Reconnect with a **new UDP port** | New row | Old pairing stays until it times out (~60 s) | Must pair again; the old row does not prevent it |
+| `dcc-bus` restart | List empty, then rebuilt from Redis | Stays if the handset speaks within a minute after the start | Continues, or pairs again |
 
 ### Z21 app / WlanMaus — IP stickiness **on**
 
@@ -73,19 +70,19 @@ configurable):
 |-------|----------|---------|
 | Silent **over 60 s** | Stays (until 72 h) | Stays |
 | Reconnect, **same IP, new port** | Same row | Stays |
-| Reconnect, **different IP** | New row | Old pairing still holds the user until unpair or 72 h |
+| Reconnect, **different IP** | New row | Old pairing stays until unpair or 72 h; the new one works beside it |
 | Two handsets behind the **same NAT IP** | **One** session | The second device inherits the first user’s pairing |
 
 Turn this on only when the club router keeps a stable IP per handset
 (DHCP reservation or NAT source-IP stickiness). Otherwise a later visitor
 can receive an IP that still owns someone else’s pairing.
 
-### WiThrottle / Engine Driver / WiFred
+### WiThrottle / LongFred / Engine Driver / WiFred
 
 Presence and pairing are **split**. Closing the TCP socket (or the idle
-sweep after **120 s** of silence on a stuck socket) removes the row.
+sweep after **120 s** of silence on a stuck socket) turns the row **Offline**.
 Redis pairing survives until **72 hours** without activity, the handset
-sends `Q`, or someone clicks **Remove paired handset**.
+sends `Q`, or someone unpairs it.
 
 | Event | Presence | Pairing | What the user sees |
 |-------|----------|---------|--------------------|
@@ -96,21 +93,30 @@ sends `Q`, or someone clicks **Remove paired handset**.
 | Idle **72 h** with no reconnect | Gone | **Gone** | Must pair again |
 | `dcc-bus` restart | List empty | Stays | Reconnect without pairing |
 
-The **Session expires …** caption is shown here. It is the Redis pairing
-deadline (last seen + 72 h), not the TCP socket lifetime.
+**Session expires** in the details is the pairing deadline (last seen + 72 h),
+not the TCP socket lifetime.
+
+A **LongFred** with a saved login and PIN never needs a code: without a session it
+registers again by itself.
 
 ---
 
-## What you see on Remotes
+## What you see
 
-**Menu → My → Remotes**, per command station.
+Users have their own handsets under **Menu → My → Handsets**. Admins have all
+handsets of the layout under **Menu → Administration → Handsets**, also connected ones
+that nobody paired. Both pages update by themselves.
 
-| UI | Meaning |
-|----|---------|
-| Row present | Presence in the live daemon |
-| **Braked (idle)** | Idle-brake clock has fired; pairing is still valid |
-| **Session expires …** | Pairing outlives presence (WiThrottle, or Z21 with IP stickiness). **Absence of this caption on a default Z21 row is expected.** |
-| **Remove paired handset** | Deletes Redis pairing **and** presence. The owner can do this for their own session. |
+| Column | Meaning |
+|--------|---------|
+| **Owner**, **Handset**, **Command station** | Who paired what, and where |
+| **State** | **Online**, **Offline** (paired, not connected), **Braked (idle)**, **Not paired** |
+| **Signal**, **Battery** | Reported once a minute by a LongFred. Other handsets do not report; the cell shows “—” |
+| **Ping** | Measured by the hub (BigFred OS). Many phones do not answer; the cell shows “—” |
+| **Disconnect** | Unpairs the handset; locomotives it drives make an emergency stop. Recorded in the audit log |
+
+**Disconnect is not a block.** A LongFred with a saved login pairs again when its
+operator drives or reconnects. Deactivate the account to keep its owner out.
 
 ---
 
@@ -118,11 +124,11 @@ deadline (last seen + 72 h), not the TCP socket lifetime.
 
 | Symptom | Likely cause | What to do |
 |---------|--------------|------------|
-| Pairing returns *You already have an active handset session* | Redis still holds a pairing for that user on this command station (another device, a Z21 port change, or a WiThrottle that disconnected but is still paired) | On **Remotes**, **Remove paired handset** for that user, or wait: ~60 s for default Z21, up to 72 h for WiThrottle / sticky Z21 |
 | Z21 user must pair again after a minute in a tunnel / flaky Wi-Fi | Default Z21 follows LAN §1.1 (60 s, no UDP) | Expected. If the club has stable per-handset IPs, consider IP stickiness — and read the cost above |
-| Z21 user must pair again after every screen lock, even after a few seconds | Source UDP port changed; old `IP:port` still occupies the user slot | Wait ~60 s, or enable IP stickiness if IPs are reserved |
-| WiThrottle vanished from the list but still drives after reopening the app | Presence dropped; pairing survived | Expected — not a leak |
-| Ghost Z21 on the list that nobody is holding | Sticky Z21 (or a daemon restart that restored pairing) with no recent UDP | **Remove paired handset**, or wait out the 72 h pairing TTL |
+| Z21 user must pair again after every screen lock, even after a few seconds | Source UDP port changed, so it counts as a new handset | Enable IP stickiness if IPs are reserved |
+| WiThrottle is offline but still drives after reopening the app | Presence dropped; pairing survived | Expected |
+| A LongFred says “Update BigFred” | BigFred is older than the handset firmware | Update BigFred |
+| Ghost Z21 on the list that nobody is holding | Sticky Z21 with no recent UDP | **Disconnect**, or wait out the 72 h pairing TTL |
 | Two WlanMaus units fight over the same locos after enabling stickiness | Both share one public/NAT IP, so they share one session | Turn stickiness off, or give each handset a reserved DHCP address |
 
 ---
@@ -130,5 +136,6 @@ deadline (last seen + 72 h), not the TCP socket lifetime.
 ## Related
 
 - User walkthrough: [Remotes](../user/remotes.md)
+- Pairing, handset API and stop rules: [`docs/handsets.md`](https://github.com/dcc-bigfred/bigfred/blob/master/docs/handsets.md) in the BigFred repository
 - Z21 LAN idle rule: [Protocol §1.1](../../specs/bigfred/protos/z21.md#11-communication)
 - Drive leases (who may move which address): [Slots](slots.md)

@@ -1,5 +1,11 @@
 # Implementation plan — WiThrottle server in dcc-bus
 
+> **Superseded in part (2026-12).** A user may have any number of handsets on a command
+> station, in any mix of protocols. The `byuser` key and the "already paired" error are
+> gone, LongFred pairs over `/handsets-api/v1`, and the client list is now
+> `GET …/remotes/handsets` with `remote.handsetsChanged`. Current behaviour:
+> [`docs/handsets.md`](https://github.com/dcc-bigfred/bigfred/blob/master/docs/handsets.md) in the BigFred repository.
+
 Expose an **optional inbound WiThrottle TCP server** inside the `dcc-bus` daemon so
 mobile throttle apps (Engine Driver, WiThrottle for iOS) and physical WiThrottle
 handsets can drive locomotives through the same command path as the browser
@@ -60,10 +66,8 @@ daemon (`Z21Roco`, LocoNet, …), exactly as the Z21 inbound server does over UD
 
 The browser WebSocket throttle, the Z21 inbound server, and the WiThrottle
 inbound server all share **one** `cmd.Router` and **one** `remotes.Coordinator`
-per `dcc-bus` process. A user may hold **at most one** inbound handset session
-per command station across protocols (enforced by the shared
-`bigfred:remote:byuser:*` Redis key) — a Z21-paired user cannot simultaneously
-hold a WiThrottle session on the same CS.
+per `dcc-bus` process. A user may hold any number of inbound handset sessions on a
+command station, across protocols.
 
 ### Protocol differences driving the design
 
@@ -93,10 +97,8 @@ roster, and small contract additions.
    `--withrottle-port`, `--withrottle-heartbeat-secs`, and
    `--withrottle-pairing-addr` are the daemon surface; `loco-server` sets
    `--enable-withrottle` from the DB row when spawning the process.
-2. **One pilot per user per CS, shared with Z21.** The shared
-   `bigfred:remote:byuser:{layout}:{cs}:{user}` key means a user cannot hold a
-   Z21 session and a WiThrottle session on the same CS at the same time.
-   `remotepairing.ErrUserAlreadyPaired` is surfaced as `ErrRemoteUserAlreadyPaired`.
+2. **Many handsets per user.** Sessions are keyed by `clientKey` only. Who drives a
+   loco, and what stops when a handset goes silent, is decided per session.
 3. **Client key is the `HU` device id**, not the TCP endpoint. The TCP remote
    address is updated on reconnect; the session, subscriptions, and Redis active
    key survive reconnect without re-pairing. This is "stickiness for free" and
@@ -355,8 +357,8 @@ sequenceDiagram
   participant Admin as Admin UI
 
   App->>D: HU<id>, N<someName>
-  D->>R: TouchSeen (unpaired; visible in /remotes/clients)
-  Admin->>S: GET /remotes/clients → sees withrottle:<id>, N=<name>
+  D->>R: TouchSeen (unpaired; visible in /remotes/handsets)
+  Admin->>S: GET /remotes/handsets → sees withrottle:<id>, N=<name>
   Admin->>S: POST /remotes/withrottle/claim {clientKey, userId}
   S->>R: CompletePairing(reqID=pre-generated for user, clientKey)
   R-->>S: active
@@ -705,12 +707,12 @@ No new routes — the existing `/remotes/*` surface is protocol-parameterized:
 
 | Route | Behavior for WiThrottle |
 |-------|--------------------------|
-| `GET /remotes/status` | Returns paired/pending state for the user on the CS; `protocol = "withrottle"` when paired or pending. |
-| `GET /remotes/clients` | Admin-only; lists every connected handset including `withrottle:<deviceId>` clients (already protocol-agnostic). |
+| `GET /remotes/status` | The user's `handsets[]` on the CS and `pendingPairing`. |
+| `GET /layouts/{id}/remotes/handsets` | Admin-only; every paired or connected handset of the layout. |
 | `POST /remotes/{protocol}/pairing` | `protocol = "withrottle"` → `CreateWithrottlePairingRequest`; returns `{displayLabel, pairingCode, expiresAt, instructions}`. |
 | `DELETE /remotes/pairing` | Cancels the user's pending code (protocol-agnostic). |
-| `PATCH /remotes/session` | Updates vehicle scope on the active session; `PublishSessionSync(scope)`. |
-| `DELETE /remotes/session` | Unpairs; `PublishSessionSync(unpair)`. |
+| `PATCH /remotes/session?clientKey=` | Updates vehicle scope of that handset; `PublishSessionSync(scope)`. |
+| `DELETE /remotes/session?clientKey=` | Unpairs that handset; `PublishSessionSync(unpair)`. |
 
 `server/cmd/withrottle_remote.go` (new) is a structural clone of
 `z21_remote.go`: `StartPairing`, `GetStatus`, `CancelPairing`, `UpdateSession`,
@@ -727,7 +729,7 @@ if req.Protocol == contract.RemoteProtocolWithrottle {
 ```
 
 `server/errors/remote.go` — reuse `ErrRemoteProtocolUnknown`,
-`ErrRemoteUserAlreadyPaired`, `ErrRemoteSessionNotFound`; add
+`ErrRemoteSessionNotFound`; add
 `ErrWithrottleServerDisabled`, `ErrWithrottlePairingScopeInvalid` if not already
 covered by the generic remote errors.
 
@@ -792,8 +794,7 @@ parsed in the `dcc-bus` cobra subcommand and forwarded by `loco-server` from the
 DB row, exactly as `--enable-z21` is today.
 
 If both `EnableZ21` and `EnableWithrottle` are on, they share the single
-`coordinator` and `pairStore`; the one-pilot-per-user rule is enforced by the
-shared `bigfred:remote:byuser:*` key.
+`coordinator` and `pairStore`.
 
 ---
 
@@ -857,7 +858,7 @@ shared `bigfred:remote:byuser:*` key.
 | MultiThrottle | `M0` and `M1` independent loco sets; `*` applies to all on instance; per-instance subscription |
 | Heartbeat | `*+` enables monitor; no `*` for `n+grace` → E-stop subscribed locos then evict; `*-` disables monitor; activity resets watchdog |
 | Reconnect | same `HU` after TCP drop → same clientKey, same session, updated addr, no re-pair |
-| One pilot per CS | Z21-paired user starting WiThrottle pairing → `ErrUserAlreadyPaired`; re-pair evicts old session |
+| Many handsets | Z21 and WiThrottle sessions of one user side by side; unpairing one leaves the other |
 | Session sync | REST `Unpair`/`UpdateSession` → `PublishSessionSync` → daemon re-syncs in-process state |
 | Fanout | loco state change → only subscribed paired clients receive `M…A…` lines; correct `<id>`/`<locoKey>` |
 | Restart | `dcc-bus` reloads active sessions from Redis; coordinator sweep resumes |
@@ -901,7 +902,6 @@ flowchart TD
 | TCP read/write race on one conn | Reads and writes for one client run on the same dispatch shard (serialized) |
 | Slow client stalls others | Shard-per-client dispatcher with inline fallback (same as Z21); `InlineFallbacks` metric |
 | Port 12090 clash with RB1110 WiThrottle | BigFred and RB1110 are separate consumers (spec §19); document that BigFred WiThrottle is for BigFred-owned CS only, or bind a different port |
-| One-pilot-per-CS blocks mixed-protocol use | By design (shared `byuser` key); surfaced as `ErrRemoteUserAlreadyPaired`; user unpairs one before pairing the other |
 | Heartbeat E-stop fires on slow phone | Grace = `n + slack`; `*-` disables monitor; `*0` advertised if dead-man disabled |
 | Full WiThrottle feature surface | Explicit unsupported list (turnouts/routes/fast clock/consists/steal/raw DCC); ignore unknown lines (spec §16.3) |
 
@@ -932,7 +932,7 @@ flowchart TD
       session scope allows (by name + DCC address + S/L); `AllowAllVehicles`
       yields `RL0` and manual address entry; the roster re-emits on
       `PATCH /remotes/session` and on pairing (sentinel → real roster).
-- [ ] One pilot per user per CS across Z21 and WiThrottle (shared `byuser` key).
+- [ ] Several handsets per user and CS, across Z21 and WiThrottle.
 - [ ] `go vet ./...`, `go test -race` (remotes, remotepairing, contract,
       dcc-bus/withrottle, server/*), `npm run lint && build` all green.
 - [ ] User documentation covers Command Station settings, `/remotes/withrottle`,
